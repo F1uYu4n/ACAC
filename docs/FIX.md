@@ -1,4 +1,4 @@
-# 分区空白问题分析与修复（v1.0.3 → v1.0.4-fix）
+# ACAC TV 客户端修复记录（v1.0.3 → v1.0.10）
 
 测试设备：海信 VIDAA TV（Android 8.0 / API 26）· 包名 `com.xx.afaf` · 原始版本 v1.0.3（versionCode 5）
 
@@ -155,7 +155,7 @@ export JAVA_HOME=/path/to/jdk11+
 export JAVA8_HOME=/path/to/jdk8
 
 # 2. 构建
-bash scripts/build.sh            # → dist/ACAC_API19_1.0.4-fix.apk
+bash scripts/build.sh            # → dist/ACAC_API19_v1.0.10.apk
 
 # 3. 安装（签名不同，必须先卸载）
 adb uninstall com.xx.afaf
@@ -174,7 +174,87 @@ I/ACACFIX: cid=1 page=3 items=30
 I/ACACFIX: cid=125 page=77 > last(76), skip
 ```
 
-## 八、已知限制
+## 八、1.0.6 4K 档位画面被横向拉宽
+
+**现象**：竖屏视频（如 `ac49029975`）播放时人物被拉得又宽又扁、上下留白消失；同一视频在 PC 浏览器正常。
+
+**根因**：源流没问题——6 个档位硬解比对，分辨率与构图比例完全一致。问题在本机 4K 竖屏解码通路：视频窗口小于源帧时，它按「宽度取窗口像素、纵向整帧」的方式裁切再拉伸。
+
+**改法**：`ui/fragment/detail/s.smali` 的 `d(List)` 组装清晰度列表时跳过 `qualityLabel` 含 `2160` 的档位，最高档自然回落到 `1080P+`。
+注意**不能按 height 判断**：竖屏 1080p 档的 height 就是 1920，会把好档位全误杀，只剩 540P/360P。
+
+**验证**：`ac49029975` 走 1080P+，比例正常；16:9 视频满屏正常。
+
+## 九、1.0.6 点「观看」后黑屏（无任何报错）
+
+**现象**：进播放器全黑、进度停在 00:00、弹幕照常飘，logcat 里没有播放器错误。
+
+**根因**：`s.d(List)` 会被调用两次——第二次传入番剧详情接口的 `playList`，对普通视频经常是空列表；而该方法一进来就 `clear()` 再重填，空列表清空后 `s.c()` 返回 `null`，媒体源根本没创建。两次回调先后取决于网络时序，所以表现为偶发。
+
+**改法**：同一个 `d(List)` 入口先统计传入列表的 representation 总数，为 0 直接 `return-void`，不再清空已有列表。
+
+**验证**：`ac49015143` 正常起播。排查这类「黑屏但无报错」时，先看 `s.c()` 的返回值，比盯着解码日志快。
+
+## 十、1.0.7 弹幕飘到左右黑边
+
+**现象**：竖屏视频窗口只有 607×1080，弹幕却横穿整块 1920 宽的屏幕，左右黑边里全是滚动的评论。
+
+**根因**：`res/layout/my_exo_styled_player_view.xml` 里 `DanmakuView` 是视频框 `AspectRatioFrameLayout` 的**兄弟节点**，宽高 `match_parent`，铺满整个播放器而不是铺满画面。
+
+**改法**：把 `DanmakuView` 移进 `AspectRatioFrameLayout` 内部，作为最后一个子节点（仍在 SurfaceView 之上）。视频框在 FIT 模式下会用算出的画面尺寸二次 `onMeasure`，`match_parent` 的子节点因此等于画面矩形。
+
+**验证**：竖屏视频弹幕只在中间竖条内滚动；16:9 视频仍是满屏弹幕。
+
+## 十一、1.0.8 双击 BACK 超时与搜索空态假加载
+
+### 11.1 BACK 双击退出窗口 2s → 4s
+
+**现象**：播放页按 BACK 提示「再按一次退出」后，2 秒内来不及按第二次（遥控器操作），toast 消失后再按又得重来。
+
+**改法**：`MainActivity.onBackPressed()` 中常量 `const-wide/16 v2, 0x7d0`（2000ms）改为 `0xfa0`（4000ms）。该常量在文件内唯一，一处改动同时放宽播放页与 Activity 级两处 `cmp-long` 判定。
+
+**验证**：间隔 3s 双击 → 退出；间隔 4.5s → 不退出且计时重置；单次 BACK 正常返回。
+
+### 11.2 搜索无结果永远显示「正在加载..」
+
+**根因**：分页列表基类 `e9/b` 的 `c:Z` 是「还有更多」标志（默认 true），`getItemCount()` 在 `c=true` 时无条件 `size + 1`，列表尾部恒渲染 load-more footer。搜索无结果时 `size=0` 但 `c` 仍为 true，整页只剩 footer。
+
+**改法**：`e9/b.smali` 的 `getItemCount()` 改为**仅当列表非空时才追加 footer**（`if-lez v1, :cond_0` 提前跳过）。对历史 / 排行 / 直播等所有复用该基类的列表同样安全——空列表本就没有「加载更多」语义。
+
+**验证**：搜索无结果关键词，结果区空白，`uiautomator dump` 中「正在加载」出现 0 次。
+
+## 十二、1.0.9 顶部频道栏焦点即切换
+
+**需求**：首页频道栏（推荐/动画/娱乐/…）原本要把焦点移到标签上再按 OK 才切换，改为焦点移动即切换。
+
+**实现**：首页两个 fragment（`ui/fragment/tab/m.smali`、`k.smali`，共用 `fragment_home.xml` 的 Material `TabLayout`）在 `h0()` 末尾（分类数据 `h9/a.g(Meta)` 触发 populate 之后）为每个 TabView 挂焦点监听。新增监听器类 `com/xx/afaf/ui/view/TabFocusSel`：hasFocus 时遍历 `tabLayout.getChildAt(0)`（SlidingTabIndicator）匹配焦点位置，调用对应 tab 的选中逻辑，`setupWithViewPager` 挂的监听会同步 `setCurrentItem`。
+
+**坑**：本 APK 的 material 库被 R8 混淆，`TabLayout.getTabAt(I)` 与 `Tab.select()` 的方法名都不存在，直接调用会 `NoSuchMethodError` 闪退。混淆映射：`getTabAt(I)` → `f(I)`，`select()` → `j(tab, true)`。另外 `k.smali` 是 `.locals 18`，引用 `p0` 前必须 `move-object/from16`。
+
+**验证**：焦点移到频道栏后按右键，选中项逐个自动切换且内容同步刷新；OK 键行为不变；进出详情页、侧栏切换后功能持续正常。
+
+## 十三、1.0.10 左侧菜单焦点即切换
+
+**需求**：左侧栏（搜索/首页/排行/直播/我的）沿用频道栏的交互，焦点上下移动即切页。
+
+**实现**：侧栏是自定义控件 `com/xx/afaf/ui/view/TabBarView`（FrameLayout），构造函数为 5 个 tab 注册 `setOnClickListener(this)`，`onClick` 里执行视觉选中 `a(i)` + 切页回调 `f.a(i)`。新增无状态监听器 `SidebarFocusSel`：`onFocusChange` 中 hasFocus 时直接 `view.performClick()`，完整复用原 onClick 逻辑（含选中态与切页），无需感知 index。挂载点在构造函数 5 条 `setOnClickListener` 之后，`.locals 5` 的 `v4` 空闲可用。
+
+**验证**：焦点进入侧栏后按 DOWN，首页 → 排行自动切换（图标高亮同步）；按 UP 回移切回首页；移到「我的」正常进个人页。频道栏切换回归正常，全新会话 0 FATAL EXCEPTION。
+
+## 十四、补丁清单
+
+除 1.0.7 的弹幕修复改的是布局 XML 外，其余全部由 `scripts/patch_smali.py` 幂等完成（每个改动点带 `ACACFIX` 标记，重放不会重复插入）：
+
+| 版本 | 函数 | 目标 |
+|---|---|---|
+| 1.0.4 | 方法体转发，见第四节 | `network/NetworkManager.smali` |
+| 1.0.6 | `patch_quality()` | `ui/fragment/detail/s.smali` 的 `d(List)` |
+| 1.0.8 | `patch_back_timeout()` | `MainActivity.smali` |
+| 1.0.8 | `patch_empty_footer()` | `e9/b.smali` 的 `getItemCount()` |
+| 1.0.9 | `patch_tab_focus()` | `ui/fragment/tab/{m,k}.smali` + `scripts/assets/TabFocusSel.smali` |
+| 1.0.10 | `patch_sidebar_focus()` | `ui/view/TabBarView.smali` + `scripts/assets/SidebarFocusSel.smali` |
+
+## 十五、已知限制
 
 - 分区固定 `sortField=rankScore`（热度），每页 30 条，翻页正常；未做「最新」/ 时长 / 日期筛选 UI（原 App 界面也没有这些控件）。实测 `sortField=createTime` 可用（按最新投稿），需要时只改一个字符串。
 - 未改动「推荐」「文章区」等其它入口的行为。
